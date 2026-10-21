@@ -190,7 +190,7 @@ struct WingBeam {
   int finishBelow = 12;  // try the exact finisher on nodes with at most this many wrong wings
   uint64_t seed = 0;     // seeded tie-break among equal scores (different runs explore different paths)
 
-  struct Layer { int8_t axis; int16_t pos; int8_t amt; };
+  struct Layer { int32_t pos; int8_t axis; int8_t amt; };
   static Layer layerOf(int N, int face, int dep, int twist) {
     static const int AX[6] = {0, 1, 2, 1, 2, 0}, POS[6] = {1, 1, 1, 0, 0, 0};
     Layer l;
@@ -202,7 +202,7 @@ struct WingBeam {
   // last axis group of the emitted sequence, for exact merged move counts
   struct Tail {
     int8_t axis = -1;
-    std::array<std::pair<int16_t, int8_t>, 64> L;
+    std::array<std::pair<int32_t, int8_t>, 64> L;
     int n = 0;
     int add(const Layer &m) {
       if (axis != m.axis) { axis = m.axis; n = 0; L[n++] = {m.pos, m.amt}; return 1; }
@@ -486,7 +486,7 @@ inline std::vector<mv> solveWingsChunked(const WingGens &G, const WingFinisher &
             std::vector<mv> m;
             for (auto r : idx)
               for (auto &x : tb->poolOf(r).movesOf(r & ~WingTableBeam::FIN))
-                m.push_back({(short)(x[0] == 1 ? 1 : 2 + k0), (short)x[1], (short)x[2]});
+                m.push_back({x[0] == 1 ? 1 : 2 + k0, (short)x[1], (short)x[2]});
             out[c] = std::move(m);
             continue;
           }

@@ -177,7 +177,7 @@ static std::vector<mv> groupsMapped(const std::vector<uint16_t> &g, int d2, int 
   for (auto k : g)
     for (int slot = 0; slot < 6; slot++) {
       int amt = (gamt(k) >> (2 * slot)) & 3, d = slot % 3 + 1;
-      if (amt) r.push_back({(short)(d == 1 ? 1 : d == 2 ? d2 : d3), (short)FACEOF[gaxis(k)][slot / 3], (short)amt});
+      if (amt) r.push_back({d == 1 ? 1 : d == 2 ? d2 : d3, (short)FACEOF[gaxis(k)][slot / 3], (short)amt});
     }
   return r;
 }
@@ -1217,6 +1217,16 @@ int main(int argc, char **argv) {
   if (!oldWings && !o.fast && !o.wingPoolFile) { o.wingDefault = o.data("wing_d6c.cls"); o.wingPoolFile = o.wingDefault.c_str(); }
   if (oldWings) o.wingPoolFile = o.wingFinFile = nullptr;
   if (o.N < 2) { usage(); return 1; }
+  // 32-bit index limits (memory and time run out well before these):
+  // the oblique pairs, My (My - 1) / 2 of them, are counted in an int
+  // (parallelFor), and --verify's sticker simulator indexes a (2N+1)^3
+  // table with an int (Cube::key)
+  const int kMaxN = 131075, kMaxVerifyN = 644;
+  if (o.N > kMaxN) { fprintf(stderr, "N = %d is too large (at most %d)\n", o.N, kMaxN); return 1; }
+  if (o.verify && o.N > kMaxVerifyN) {
+    fprintf(stderr, "N = %d is too large for --verify (at most %d)\n", o.N, kMaxVerifyN);
+    return 1;
+  }
 
   if (!o.seed) {
     std::random_device rd;

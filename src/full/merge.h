@@ -24,7 +24,7 @@
 #include <thread>
 #include <mutex>
 
-struct PLayer { int8_t axis; int16_t pos; int8_t amt; };
+struct PLayer { int32_t pos; int8_t axis; int8_t amt; };  // pos up to N: 16 bits overflowed at N = 32768
 
 struct MergeInst {
   std::vector<PLayer> moves;
@@ -155,7 +155,7 @@ class Merger {
     mergedMoves = cost;
     std::vector<mv> out;
     for (auto &g : tail)
-      for (auto &l : g.layers) out.push_back(toMove({g.axis, l.first, l.second}));
+      for (auto &l : g.layers) out.push_back(toMove({l.first, g.axis, l.second}));
     return out;
   }
 
@@ -259,7 +259,7 @@ class Merger {
     if (order) *order = ord;
     std::vector<mv> out;
     for (auto &g : tail)
-      for (auto &l : g.layers) out.push_back(toMove({g.axis, l.first, l.second}));
+      for (auto &l : g.layers) out.push_back(toMove({l.first, g.axis, l.second}));
     return out;
   }
 
@@ -555,7 +555,7 @@ class Merger {
     if (order) *order = seq;
     std::vector<mv> out;
     for (auto &g : tail)
-      for (auto &l : g.layers) out.push_back(toMove({g.axis, l.first, l.second}));
+      for (auto &l : g.layers) out.push_back(toMove({l.first, g.axis, l.second}));
     return out;
   }
 
@@ -805,7 +805,7 @@ class Merger {
     if (order) *order = best;
     std::vector<mv> out;
     for (auto &g : tail)
-      for (auto &l : g.layers) out.push_back(toMove({g.axis, l.first, l.second}));
+      for (auto &l : g.layers) out.push_back(toMove({l.first, g.axis, l.second}));
     return out;
   }
 
@@ -816,7 +816,7 @@ class Merger {
  public:  // (Group and push are public for devtools experiments)
   struct Group {
     int8_t axis;
-    std::vector<std::pair<int16_t, int8_t>> layers;  // (pos, amount), amount != 0
+    std::vector<std::pair<int32_t, int8_t>> layers;  // (pos, amount), amount != 0
   };
   static void push(std::vector<Group> &t, long &c, const PLayer &p) {
     if (!t.empty() && t.back().axis == p.axis) {
