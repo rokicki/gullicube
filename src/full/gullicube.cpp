@@ -52,6 +52,7 @@
 #include "replay.h"
 #include "facelets.h"
 #include "cornersolver.h"
+#include "freewings.h"
 #include "../pair/cube.h"
 #include <atomic>
 #include <chrono>
@@ -219,6 +220,10 @@ struct Opts {
                      // (false = --perpair: wings once, best solution per pair combined across runs)
   bool finish = true;  // pair finish table (default except --fast; --finish / --nofinish)
   bool finishGiven = false;
+  bool freeWings = false;  // wings with the frame free (pairing only), then a 3x3 solve (instead of corners first)
+  int wingMode = -1;       // -1 automatic, 0 frame kept (--framewings / --oldwings), 1 frame free (--freewings)
+  std::string wingWhy;     // why that wing strategy (announced at the start)
+  int fwWidth = 16, fwGroup = 64;  // --fwwidth / --fwgroup: joint beam width, orbits per joint group
 };
 
 // ------------------------------------------------------------------ loaded once, read-only while solving
@@ -256,6 +261,7 @@ struct Res {
   OrbitModel midModelR;
   mutable Pool midExt;
   mutable std::map<std::pair<int, uint32_t>, uint32_t> midExtIndex;
+  mutable fw::Driver freeWings;  // --freewings
   bool load(const Opts &o) {
     double tl = now(), tl0 = tl;
     std::deque<std::string> names;  // default data file paths (stable storage for the const char * below)
@@ -383,6 +389,10 @@ struct Res {
 
       }
     }
+    if (o.freeWings) {
+      freeWings.init(o.threads, o.fwWidth, o.fwGroup, o.N & 1);
+      mark("frame-free wing pool");
+    }
     wingGens.build();
     std::vector<std::vector<std::array<int, 3>>> seqs;
     for (size_t a = 0; a < wingPool.size(); a++) {
@@ -471,6 +481,112 @@ static void parallelFor(int n, int threads, const std::atomic<bool> *stop, F fn)
   for (auto &t : th) t.join();
 }
 
+// colours of the 3x3 edge stickers and corner stickers when solved
+static const threecube &solvedThree() { static threecube t('C', 1); return t; }
+// odd N: the middle edges as a src-form permutation of the 24 edge stickers
+static fw::P middleEdgePerm(const threecube &tc) {
+  const threecube &sv = solvedThree();
+  fw::P m;
+  for (int j = 0; j < 24; j++) {
+    int y = 0, pj = fw::PARTNER[j];
+    while (y < 24 && !(sv.edge.a[y] == tc.edge.a[j] && sv.edge.a[fw::PARTNER[y]] == tc.edge.a[pj])) y++;
+    m[j] = y < 24 ? y : 0;
+  }
+  return m;
+}
+static int cornerPermParity(const threecube &tc) {
+  const threecube &sv = solvedThree();
+  int key[8], perm[8];
+  for (int c = 0; c < 8; c++) { key[c] = 0; for (int i = 0; i < 3; i++) key[c] |= 1 << sv.corner.a[threecube::cor[c][i]]; }
+  for (int c = 0; c < 8; c++) {
+    int k = 0; for (int i = 0; i < 3; i++) k |= 1 << tc.corner.a[threecube::cor[c][i]];
+    perm[c] = 0; while (perm[c] < 8 && key[perm[c]] != k) perm[c]++;
+  }
+  int par = 0, seen = 0;
+  for (int c = 0; c < 8; c++) if (!(seen >> c & 1)) { int len = 0; for (int x = c; !(seen >> x & 1); x = perm[x]) seen |= 1 << x, len++; par ^= (len + 1) & 1; }
+  return par;
+}
+// 3x3 solve of the reduced cube (brobdicube's two-phase): corners and edges, the
+// edges being the middle edges (odd N) or the paired wing orbit 0 (even N)
+static bool solveThree(xcube &cube, bool odd, std::vector<mv> &rec) {
+  static auto *p1 = new prunetable<7, 10000019, 12>("phase1");
+  static auto *p2 = new prunetable<8, 50000017, 18, 1>("phase2");
+  static std::once_flag built;
+  std::streambuf *old = std::cout.rdbuf(nullptr);
+  std::call_once(built, [] { threecube c1('1', 1); p1->fillit(c1); threecube c2('C', 1); p2->fillit(c2); });
+  auto three = [&] {
+    threecube cc = cube.tc;
+    if (!odd) for (int j = 0; j < 24; j++) cc.edge.a[j] = solvedThree().edge.a[cube.wingorbits[0].a[j]];
+    return cc;
+  };
+  bool ok = true;
+  threecube c1 = three().tophase1();
+  if (p1->solve(c1) < 0) ok = false;
+  else {
+    for (auto &m : p1->mvs) { domove(m, cube, true); rec.push_back(m); }
+    threecube c2 = three();
+    if (p2->solve(c2) < 0) ok = false;
+    else for (auto &m : p2->mvs) { domove(m, cube, true); rec.push_back(m); }
+  }
+  std::cout.rdbuf(old);
+  return ok;
+}
+
+// --freewings: wings with the frame free (fw::Driver), then a 3x3 solve
+static EdgesOut runFreeEdges(const Res &R, const Opts &o, const xcube &initial, bool keepMoves, uint64_t seed) {
+  EdgesOut E;
+  const int N = o.N, My = (N - 2) / 2, Mx = N - 2 - My;
+  const bool odd = N & 1;
+  E.cube = initial;
+  xcube &cube = E.cube;
+  auto emit = [&](const std::vector<mv> &s) { if (keepMoves) E.moves.insert(E.moves.end(), s.begin(), s.end()); };
+  double ts = now();
+  if (odd) {  // centre centres first: middle-layer turns move the middle edges, the wings' reference
+    auto bad = [&] { int w = 0; for (int f = 0; f < 6; f++) w += cube.ccs[f] != f; return w; };
+    for (int step = 0; step < 2 && bad(); step++) {
+      int w0 = bad();
+      bool done = false;
+      for (short f = 0; f < 3 && !done; f++)
+        for (short tw = 1; tw < 4 && !done; tw++) {
+          domove({Mx + 1, f, tw}, cube, true);
+          if (bad() < w0) { emit({{Mx + 1, f, tw}}); E.corners++; done = true; }
+          else domove({Mx + 1, f, (short)(4 - tw)}, cube, true);
+        }
+    }
+    if (bad()) { fprintf(stderr, "could not orient centre centres\n"); return E; }
+    for (int f = 0; f < 6; f++) cube.tc.centercenters[f] = f;
+  }
+  std::vector<fw::P> st(My);
+  for (int k = 0; k < My; k++)
+    for (int j = 0; j < 24; j++) st[k][j] = cube.wingorbits[k].a[j];
+  auto out = R.freeWings.solve(st, odd ? middleEdgePerm(cube.tc) : fw::ident(), odd, odd ? 0 : cornerPermParity(cube.tc), seed);
+  if (!out.empty() && out[0].first == -2) { fprintf(stderr, "frame-free wing solve failed\n"); return E; }
+  std::vector<mv> seq;
+  for (auto &pr : out) seq.push_back({pr.first < 0 ? 1 : pr.first + 2, (short)(pr.second % 18 / 3), (short)(pr.second % 3 + 1)});
+  for (auto &m : seq) domove(m, cube, true);
+  emit(seq);
+  E.wings = seq.size();
+  E.tWings = now() - ts;
+  phaseMark("wings");
+  ts = now();
+  std::vector<mv> rec;
+  if (!solveThree(cube, odd, rec)) { fprintf(stderr, "3x3 solve failed\n"); return E; }
+  emit(rec);
+  E.corners += rec.size();
+  E.tCorners = now() - ts;
+  phaseMark("corners");
+  for (int k = 0; k < My; k++)
+    for (int j = 0; j < 24; j++)
+      if (cube.wingorbits[k].a[j] != j) { fprintf(stderr, "wing orbit %d not solved after the 3x3\n", k); return E; }
+  if (getenv("GULLI_WINGSONLY")) {
+    printf("WINGSONLY N=%d corners %ld wings %ld (%.2f per orbit) %.3fs 3x3 %.3fs\n", N, E.corners, E.wings,
+           My ? (double)E.wings / My : 0.0, E.tWings, E.tCorners);
+    exit(0);
+  }
+  E.ok = true;
+  return E;
+}
+
 static EdgesOut runEdges(const Res &R, const Opts &o, const xcube &initial, int wingWidth, const std::atomic<bool> *stop,
                          bool keepMoves, uint64_t seed) {
   EdgesOut E;
@@ -483,6 +599,7 @@ static EdgesOut runEdges(const Res &R, const Opts &o, const xcube &initial, int 
 
   // ---------------------------------------------------------------- 0. corners
   double ts = now();
+  if (o.freeWings) return runFreeEdges(R, o, initial, keepMoves, seed);
   if (odd) {
     // Orient the centre centres with middle-layer turns, judged by xcube::ccs
     // (which matches physical cubes).  threecube::centercenters rotates the
@@ -540,6 +657,11 @@ static EdgesOut runEdges(const Res &R, const Opts &o, const xcube &initial, int 
       if (cube.wingorbits[k].a[j] != j) { fprintf(stderr, "wing orbit %d not solved\n", k); return E; }
   E.tWings = now() - ts;
   phaseMark("wings");
+  if (getenv("GULLI_WINGSONLY")) {  // experiments: report the wing phase and stop
+    printf("WINGSONLY N=%d corners %ld wings %ld (%.2f per orbit) %.3fs\n", N, E.corners, E.wings,
+           My ? (double)E.wings / My : 0.0, E.tWings);
+    exit(0);
+  }
   E.ok = true;
   return E;
 }
@@ -1128,6 +1250,12 @@ static void usage() {
       "    --wingbeamcost c  wing beam pool: class images up to c moves (default 7)\n"
       "    --wingfin f     wings: finish-table pool for an expanded --wingpool\n"
       "    --oldwings      wings: the older setup/commutator beam\n"
+      "    --freewings     wings with the frame free (pairing only), then a 3x3 solve instead of\n"
+      "                    corners first: about 9 fewer moves per wing orbit (default, except --fast)\n"
+      "    --framewings    wings keeping the frame: corners first, then setup/commutator wing\n"
+      "                    algorithms merged across orbits (default with --fast)\n"
+      "    --fwwidth n     frame-free wings: joint beam width (default 16)\n"
+      "    --fwgroup n     frame-free wings: wing orbits per joint beam (default 64, at most 64)\n"
       "    --wingfactor f  wing beam width = f x the -b width (default 4)\n",
       stderr);
 }
@@ -1190,6 +1318,10 @@ int main(int argc, char **argv) {
     else if (a == "--wingpool") o.wingPoolFile = argv[++i];  // wings: table beam over this mined pool
     else if (a == "--wingfin") o.wingFinFile = argv[++i];    // wings: finish table from this pool
     else if (a == "--oldwings") oldWings = true;             // wings: the older WingBeam
+    else if (a == "--freewings") o.wingMode = 1;             // wings with the frame free, then a 3x3 solve
+    else if (a == "--framewings") o.wingMode = 0;            // wings keeping the frame (corners solved first)
+    else if (a == "--fwwidth") o.fwWidth = atoi(argv[++i]);  // frame-free wings: joint beam width
+    else if (a == "--fwgroup") o.fwGroup = atoi(argv[++i]);  // frame-free wings: orbits per joint group (<= 64)
     else if (a == "--wingfactor") o.wingFactor = atoi(argv[++i]);  // wing width = factor x -b
     else if (a == "--wingbeamcost") o.wingBeamCost = atoi(argv[++i]);  // wing beam pool: images up to c moves
     else if (a == "--seam") o.seam = true;                   // pair/diag/mid beams: seam-aware costs
@@ -1212,10 +1344,21 @@ int main(int argc, char **argv) {
   const bool timeMode = !widthGiven && !o.doubling && !o.fast && o.timeBudget != 0;
   gMergeThreads = std::max(1, o.threads);
   if (o.fast && !o.finishGiven) o.finish = false;
-  // wings: the mined-pool table beam by default, except --fast (thousands of
-  // wing orbits at huge N) or --oldwings
+  // wing strategy: frame free (pair the wings, then a 3x3 solve) unless
+  // overridden; --fast and --oldwings keep the frame (the fast setup/commutator
+  // beam: the frame-free joint beam is ~45 ms per wing orbit)
+  if (o.wingMode < 0) {
+    if (oldWings) o.wingMode = 0, o.wingWhy = "--oldwings";
+    else if (o.fast) o.wingMode = 0, o.wingWhy = "automatic: --fast";
+    else o.wingMode = 1, o.wingWhy = "automatic";
+  } else o.wingWhy = o.wingMode ? "--freewings" : "--framewings";
+  if (o.wingMode == 1 && oldWings) { fprintf(stderr, "--oldwings and --freewings conflict\n"); return 2; }
+  o.freeWings = o.wingMode == 1;
+  // frame-kept wings: the mined-pool table beam by default, except --fast
+  // (thousands of wing orbits at huge N) or --oldwings
   if (!oldWings && !o.fast && !o.wingPoolFile) { o.wingDefault = o.data("wing_d6c.cls"); o.wingPoolFile = o.wingDefault.c_str(); }
-  if (oldWings) o.wingPoolFile = o.wingFinFile = nullptr;
+  if (oldWings || o.freeWings) o.wingPoolFile = o.wingFinFile = nullptr;
+  o.fwGroup = std::max(1, std::min(64, o.fwGroup));
   if (o.N < 2) { usage(); return 1; }
   // 32-bit index limits (memory and time run out well before these):
   // the oblique pairs, My (My - 1) / 2 of them, are counted in an int
@@ -1234,8 +1377,13 @@ int main(int argc, char **argv) {
     if (!o.seed) o.seed = 1;
   }
   printf("# seed %llu\n", (unsigned long long)o.seed);
+  const int My = (o.N - 2) / 2;
+  if (My > 0) {
+    if (o.freeWings) printf("# wings: frame free, then a 3x3 solve; joint beam width %d, groups of %d orbits (%s)\n", o.fwWidth, o.fwGroup, o.wingWhy.c_str());
+    else printf("# wings: frame kept, corners solved first (%s)\n", o.wingWhy.c_str());
+  }
   rng.seed(o.seed);
-  const int N = o.N, My = (N - 2) / 2, Mx = N - 2 - My;
+  const int N = o.N, Mx = N - 2 - My;
 
   double t0 = now();
   auto R = std::make_unique<Res>();

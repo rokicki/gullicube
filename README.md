@@ -43,11 +43,23 @@ lookup).
 
 ## How it solves
 
-1. **Corners** (and, on odd cubes, middle edges and centre centres):
-   optimal for just corners, two-phase for corners and middle edges.
-2. **Wings**, one orbit per depth, with centres free: a beam search over mined
-   wing algorithms, with a finish table of every state one algorithm solves.
-   The per-depth solutions are merged to cancel setup turns.
+1. **Edges and corners**, centres free.  The wing strategy is chosen at the
+   start and announced (`# wings: ...`); `--freewings` / `--framewings`
+   override it.
+   - **Frame free** (default, except `--fast`): the wings are only *paired*,
+     relative to a reference (odd N: the middle edges; even N: wing orbit 0,
+     paired first without OLL / PLL parity), so face turns never need undoing.
+     A joint beam runs over groups of up to 64 orbits that share face turns,
+     with a finish table of every orbit state one sequence of up to 5 moves
+     solves, and complete fallbacks.  A 3x3 solve (two-phase) follows; on odd
+     cubes the centre centres are oriented first.  About 19 moves per wing
+     orbit, against about 26-30 for the frame-kept beam (`src/full/freewings.h`;
+     experiments in `src/exp/freewings.cpp`).
+   - **Frame kept** (`--framewings`, `--fast`): corners first (optimal for
+     just corners; two-phase for corners and middle edges on odd cubes), then
+     one beam per wing depth over mined wing algorithms that keep the frame,
+     with a finish table; the per-depth solutions are merged to cancel setup
+     turns.
 3. **Oblique centre orbits**, solved in pairs (x,y)/(y,x): a beam over pair
    algorithms with exact one-algorithm finishes (finish table), with costs that
    count cancellation between consecutive algorithms.

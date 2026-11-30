@@ -26,3 +26,10 @@ clean:
 	rm -f gullicube $(OBJS)
 
 .PHONY: clean
+
+# experimental: wing pairing with the frame free (src/exp)
+freewings: src/exp/freewings.o src/full/brobglue.o $(BROB)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDLIBS)
+
+src/exp/%.o: src/exp/%.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -Wall -c -o $@ $<
