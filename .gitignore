@@ -1,6 +1,7 @@
 # build products
 /gullicube
 /freewings
+/scramble
 *.o
 *.dSYM/
 .DS_Store

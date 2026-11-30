@@ -22,8 +22,12 @@ src/full/%.o: src/full/%.cpp $(HDRS)
 src/brob/%.o: src/brob/%.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -w -c -o $@ $<
 
+# random move scrambles: ./scramble N length [seed]
+scramble: src/tools/scramble.cpp
+	$(CXX) $(CXXFLAGS) -Wall -o $@ $<
+
 clean:
-	rm -f gullicube $(OBJS)
+	rm -f gullicube scramble $(OBJS)
 
 .PHONY: clean
 

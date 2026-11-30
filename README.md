@@ -37,6 +37,8 @@ lookup).
   repeated.  Every limit is work-based, so the same N, scramble, options and
   seed give the same solution on any machine and any thread count (`-t`).
   The exceptions are `--time` (a wall-clock budget) and stopping with Ctrl-C.
+  `test/repro.sh` checks this: it solves a few seeds at several `-t` values
+  and compares the solutions (a few minutes).
 - **Checking:** `--verify` replays scramble + solution on an independent
   sticker simulator. It needs a move scramble (`-r`, `-R` or `-i`).
 - **Effort:** by default, an effort of 10 + 50 N/1024 reference seconds:
@@ -47,6 +49,17 @@ lookup).
   the width (`--wingfactor`), and the merge gets a work budget of half the
   pair beam's work (`--mergeshare`).
 - **Memory:** about 3 GB (0.6 GB with `--fast`).
+
+## Scrambles and the viewer
+
+```sh
+make scramble
+./scramble 100 500 > scr.txt                 # 500 random layer turns on 100x100x100 (seed on stderr)
+./gullicube 100 -i -o < scr.txt > sol.txt     # solve it
+```
+
+The solutions can be watched in cubeview, a browser viewer for large cubes
+(a separate repository: `cubeview.html`, opened from disk).
 
 ## How it solves
 
