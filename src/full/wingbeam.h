@@ -134,6 +134,7 @@ struct WingTableBeam {
   int keepSolved = 2;  // reject algorithms moving more than (keepSolved - 1) wings already in place (0: off)
 
   const WingPool *finPool = nullptr;  // finish-table algorithms (may be a larger pool than the beam's)
+  int finMinCorrect = 0;  // a state one finish algorithm solves has at least this many wings in place
   // per slot: bitset over the pool's algorithms that move that slot (for keepSolved)
   size_t nw = 0;
   std::vector<uint64_t> BS;  // 24 * nw words
@@ -141,6 +142,9 @@ struct WingTableBeam {
     pool = &p;
     finPool = fin ? fin : &p;
     const WingPool &FP = *finPool;
+    finMinCorrect = 24;
+    for (size_t a = 0; a < FP.size(); a++) finMinCorrect = std::min(finMinCorrect, 24 - __builtin_popcount(FP.suppMask[a]));
+    if (getenv("WINGSTAT")) fprintf(stderr, "wing finish: states with >= %d wings in place\n", finMinCorrect);
     std::mt19937_64 r(777);
     for (auto &z : Z) for (auto &x : z) x = r();
     size_t sz = 1;
@@ -228,7 +232,7 @@ struct WingTableBeam {
     struct Ctx {
       std::vector<Slot> table;
       MinTree minTree;
-      int filled = 0, weakest = INT32_MIN, best4 = 1 << 30, bestNode = -1;
+      int filled = 0, weakest = INT32_MIN, best4 = 1 << 30, bound4 = 1 << 30, bestNode = -1;
       long bestFin = -1, bestFinAlg = -1;
       std::vector<uint64_t> ones, twos;
     };
@@ -241,6 +245,7 @@ struct WingTableBeam {
       cx.filled = 0;
       cx.weakest = INT32_MIN;
       cx.best4 = best4;
+      cx.bound4 = best4;  // prune against the level-start best: the same for every split of the level
       cx.bestNode = -1;
       for (size_t li = from; li < to; li++) {
         if ((li & 63) == 0 && stop && stop->load(std::memory_order_relaxed)) return;  // Ctrl-C: within a level too
@@ -285,7 +290,10 @@ struct WingTableBeam {
           const int g4 = nd.g4 + 4 * (P.cost[a] + sv);
           const uint16_t ntail = P.ngroups[a] == 1 ? merged == 0xFFFF && sv == 0 ? P.lastG[a] : merged : P.lastG[a];
           int sc = mul * c - g4;
-          if (sc < cx.weakest || g4 >= cx.best4) return;
+          // the finish probe comes before the (split-dependent) weakest-slot cut,
+          // so which finishes are seen does not depend on the threads
+          const bool probe = useFinish && c >= finMinCorrect;  // exact: other children cannot be finished
+          if (g4 >= cx.bound4 || (!probe && sc < cx.weakest)) return;
           uint64_t h = nd.h;
           const auto &src = P.src[a];
           for (uint32_t m = P.suppMask[a]; m; m &= m - 1) {
@@ -293,11 +301,12 @@ struct WingTableBeam {
             h ^= Z[j][nd.v[j]] ^ Z[j][nd.v[src[j]]];
           }
           if (seen[h & (SEEN - 1)] == h) return;
-          if (useFinish) {
+          if (probe) {
             long f = findFinish(h);
             uint16_t mg;
             int fc4 = f >= 0 ? 4 * (finPool->cost[f] + seam(ntail, finPool->firstG[f], mg)) : 0;
             if (f >= 0 && g4 + fc4 < cx.best4) { cx.best4 = g4 + fc4; cx.bestNode = ni; cx.bestFin = f; cx.bestFinAlg = a; }
+            if (sc < cx.weakest) return;
           }
           const size_t si = slotOf(h);
           Slot &sl = cx.table[si];

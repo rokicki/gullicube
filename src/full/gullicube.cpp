@@ -124,8 +124,13 @@ static bool gOldMerge = false;   // --oldmerge: merge beam / greedy merge (the p
 static int gMergeRestarts = 256; // --mergerestarts
 static int gMergeThreads = 1;    // the merge's restarts run on the solve's threads (-t)
 // restarts: at most this many restarts of the default merge (-1: --mergerestarts)
+// Merge work budgets are counted in merge ops (merge.h, about 22 ns each here),
+// set from the pair beam's work in nodes expanded (about 31 us of wall time
+// each on 10 threads here): --mergeshare x that, and at least ~1 s worth.
+static constexpr double kMergeOpsPerPairNode = 1400;
+static constexpr long kMinMergeOps = 45000000;
 static std::vector<mv> mergeWith(Merger &mg, int beamOpt, long &raw, long &merged, std::vector<int> *order = nullptr,
-                                 double budget = 0, const char *what = "", int restarts = -1) {
+                                 long opBudget = 0, const char *what = "", int restarts = -1) {
   size_t n = mg.insts.size();
   if (const char *dump = getenv("MERGEDUMP")) {  // experiment: write the merge input (devtools/mergebound)
     static std::atomic<int> seq{0};
@@ -142,16 +147,14 @@ static std::vector<mv> mergeWith(Merger &mg, int beamOpt, long &raw, long &merge
       fclose(f);
     }
   }
-  mg.budget = budget;
+  mg.opBudget = opBudget;
   if (gPairMerge) {
-    mg.budget = budget;
     double t0 = now();
     auto r = mg.mergePairwise(raw, merged, order);
     if (getenv("MERGETIME")) fprintf(stderr, "  merge %s: %zu instances, pairwise: %.3fs\n", what, n, now() - t0);
     return r;
   }
   if (!gOldMerge && beamOpt < 0) {  // pairwise (or levels) + improvement + restarts within the budget
-    mg.budget = budget;
     mg.restarts = restarts >= 0 ? std::min(restarts, gMergeRestarts) : gMergeRestarts;
     mg.threads = gMergeThreads;
     double t0 = now();
@@ -161,9 +164,9 @@ static std::vector<mv> mergeWith(Merger &mg, int beamOpt, long &raw, long &merge
     return r;
   }
   int w = beamOpt >= 0 ? beamOpt : n <= 400 ? 256 : n <= 1500 ? 64 : 0;
-  // the merge beam costs about n^2 x width x 9e-8 s (measured): fit the width to the budget
-  if (beamOpt < 0 && budget > 0)
-    while (w >= 4 && 9e-8 * (double)n * n * w > budget) w /= 2;
+  // the merge beam costs about n^2 x width x 9e-8 s (measured), ~4 ops: fit the width to the budget
+  if (beamOpt < 0 && opBudget > 0)
+    while (w >= 4 && 4.0 * n * n * w > opBudget) w /= 2;
   if (w < 4) w = 0;
   double t0 = now();
   auto r = w ? mg.mergeBeam(w, raw, merged, order) : mg.merge(raw, merged, order);
@@ -214,7 +217,7 @@ struct Opts {
   double timeBudget = -1;  // --time: seconds from start (-1: 10 + 50 N/1024; 0: off, plain -b width)
   int mergeBeam = -1;    // merge beam width (0: greedy merge; -1: by merge size, see mergeWith)
   bool pairMerge = false;  // pairwise (greedy-edge) merge instead (merge.h mergePairwise)
-  double mergeShare = 0.5;  // greedy merge time budget = share x pair beam time
+  double mergeShare = 0.5;  // merge work budget = share x the pair beam's work
   bool seam = true;      // pair/diag/mid beams: seam-aware costs (measured: -1% quality, -4.8% --fast)
   bool whole = true;  // -2: re-solve the whole cube (wings too) at every width, keep the best whole solve
                      // (false = --perpair: wings once, best solution per pair combined across runs)
@@ -419,6 +422,7 @@ struct Res {
       // the wing orbits run in parallel; spare threads split each beam level
       const int orbits = std::max(1, (o.N - 2) / 2);
       wingTable.threads = std::max(1, o.threads / std::min(orbits, std::max(1, o.threads)));
+      if (getenv("WINGTHREADS")) wingTable.threads = atoi(getenv("WINGTHREADS"));
     }
     return true;
     mark("wing table beam"); (void)tl0;
@@ -741,7 +745,7 @@ static bool solvePairs(const Res &R, const Opts &o, const xcube &cube, int width
 // Apply the chosen pair solutions to a copy of the post-edges cube, then solve
 // the diagonals and mids.  Returns the complete result (including phase A).
 static Result finishCentres(const Res &R, const Opts &o, const EdgesOut &E, const std::vector<PairSol> &pj, int width,
-                            const std::atomic<bool> *stop, bool keepMoves, double tPairSolve = 0) {
+                            const std::atomic<bool> *stop, bool keepMoves, long pairNodes = 0) {
   Result res;
   const int N = o.N, My = (N - 2) / 2, Mx = N - 2 - My;
   const bool odd = N & 1, quick = quickPath(o);
@@ -770,9 +774,9 @@ static Result finishCentres(const Res &R, const Opts &o, const EdgesOut &E, cons
   size_t nPairInst = 0;
   for (auto &j : pj) nPairInst += j.sol.size();
   const bool one = o.oneMerge && !quick && !o.fast && nPairInst <= 20000;
-  // merge time budget: a share of the pair beam's time, at least 1 s (small
-  // cubes: the beam takes milliseconds, and the merge beam is worth ~3% there)
-  const double mergeBudget = o.mergeShare > 0 ? std::max(1.0, o.mergeShare * tPairSolve) : 0;
+  // merge work budget: a share of the pair beam's work, at least ~1 s worth
+  // (small cubes: the beam takes milliseconds, and the merge beam is worth ~3% there)
+  const long mergeBudget = o.mergeShare > 0 ? std::max(kMinMergeOps, (long)(o.mergeShare * pairNodes * kMergeOpsPerPairNode)) : 0;
   // replay the merged sequences on the cube (and check it) only when verifying:
   // replaying millions of moves costs ~N per move and dominated large quality solves
   const bool replay = !quick && (o.verify || getenv("REPLAY"));
@@ -989,7 +993,7 @@ static Result finishCentres(const Res &R, const Opts &o, const EdgesOut &E, cons
         res.diagmidRaw = res.diagmid = seq.size();
       } else {
         mg.stop = stop;
-        seq = mergeWith(mg, o.mergeBeam, res.diagmidRaw, res.diagmid, nullptr, one ? mergeBudget : 0.2 * mergeBudget, "diagmid",
+        seq = mergeWith(mg, o.mergeBeam, res.diagmidRaw, res.diagmid, nullptr, one ? mergeBudget : mergeBudget / 5, "diagmid",
                         one ? 0 : -1);
         if (stopped()) { res.aborted = true; return res; }
       }
@@ -1070,18 +1074,21 @@ static Result finishCentres(const Res &R, const Opts &o, const EdgesOut &E, cons
 }
 
 // A single complete solve at one width: A, B, C.
+// edges: a phase A result to reuse (frame-free wings do not depend on the width)
 static Result solveOnce(const Res &R, const Opts &o, const xcube &initial, int width, const std::atomic<bool> *stop,
-                        bool keepMoves, uint64_t seed) {
+                        bool keepMoves, uint64_t seed, const EdgesOut *edges = nullptr) {
   double t0 = now();
-  EdgesOut E = runEdges(R, o, initial, width * o.wingFactor, stop, keepMoves, seed);
+  EdgesOut E = edges ? *edges : runEdges(R, o, initial, width * o.wingFactor, stop, keepMoves, seed);
   if (!E.ok) { Result r; r.aborted = E.aborted; return r; }
   double ts = now();
   std::vector<PairSol> pj;
   long retries = 0, fallback = 0;
+  const long nodes0 = R.pairBeam.workNodes.load();
   if (!solvePairs(R, o, E.cube, width, stop, pj, retries, fallback)) { Result r; r.aborted = stop && stop->load(); return r; }
   double tPairSolve = now() - ts;
+  const long pairNodes = R.pairBeam.workNodes.load() - nodes0;
   phaseMark("pair beams");
-  Result r = finishCentres(R, o, E, pj, width, stop, keepMoves, tPairSolve);
+  Result r = finishCentres(R, o, E, pj, width, stop, keepMoves, pairNodes);
   r.retries = retries;
   r.retryFailed = fallback;
   r.tPairSolve = tPairSolve;
@@ -1198,9 +1205,14 @@ static void usage() {
       "  search:\n"
       "    --nosym         full finish tables (default: one state per orbit of the four rotations\n"
       "                    about the U-D axis, 4x smaller)\n"
-      "    --time s        time budget in seconds from start (default: 10 + 50 N/1024): solves at widths\n"
-      "                    1, 2, 4, ... for about 10% of it, then one final run at the width predicted to\n"
-      "                    fit the rest; the best solve wins.  -b, -2, --fast or --time 0: no budget\n"
+      "    (default)       an effort of 10 + 50 N/1024 reference seconds: solves at widths 1, 2, 4, ...\n"
+      "                    for about 10% of it, then one final run at the widest width that fits the\n"
+      "                    rest, all planned from a calibrated cost model; the best solve wins.  Every\n"
+      "                    limit is work-based, so the same N, scramble and --seed give the same solve\n"
+      "                    on any machine and thread count (unless interrupted with Ctrl-C)\n"
+      "    --time s        instead, a wall-clock budget in seconds from start: the same schedule scaled\n"
+      "                    to this machine by timing the probes (not reproducible).  -b, -2, --fast or\n"
+      "                    --time 0: no budget\n"
       "    -b w            beam width, all phases (with -2: the maximum width)\n"
       "    -2              growing widths until Ctrl-C: the whole cube is re-solved at each width\n"
       "                    (wings at 4x the width, a fresh seed per run); the best solve is kept\n"
@@ -1212,11 +1224,11 @@ static void usage() {
       "    --fast          speed over moves: small pair pool, no merging, width 1 unless -b\n"
       "    -E              older pair endgame search (superseded by the finish tables; several GB)\n"
       "    --onemerge/--twomerge  one merge for pairs + diagonals + mids (default), or pairs first\n"
-      "    --mergeshare f  greedy merge time budget = f x the pair beam time (default 0.5; 0 = unlimited)\n"
+      "    --mergeshare f  merge work budget = f x the pair beam's work (default 0.5; 0 = unlimited)\n"
       "    --mergebeam w   merge with a beam of width w (0: the greedy merge); with --oldmerge the\n"
       "                    default is 256 up to 400 algorithm instances, 64 up to 1500, else greedy\n"
       "    --mergerestarts k  merge: at most k seeded restarts of the pairwise merge within the\n"
-      "                    merge time budget, on the -t threads (default 256; -2: at least 4 x width)\n"
+      "                    merge work budget, on the -t threads (default 256; -2: at least 4 x width)\n"
       "    --oldmerge      merge with the merge beam / greedy merge (the previous default)\n"
       "    --pairmerge     merge with the plain pairwise merge (no improvement, no restarts)\n"
       "    --seam/--noseam pair/diagonal/mid beams: cost minus moves cancelling with the previous\n"
@@ -1331,7 +1343,7 @@ int main(int argc, char **argv) {
     else if (a == "--oldmerge") gOldMerge = true;                   // previous default merge (comparison)
     else if (a == "--mergerestarts") gMergeRestarts = atoi(argv[++i]);
     else if (a == "--mergebeam") o.mergeBeam = atoi(argv[++i]);  // merge beam width (0: greedy; default by size)
-    else if (a == "--mergeshare") o.mergeShare = atof(argv[++i]);  // merge time budget / pair beam time
+    else if (a == "--mergeshare") o.mergeShare = atof(argv[++i]);  // merge work budget / pair beam work
     else if (a == "--noseam") o.seam = false;
     else if (a == "--usage") o.usageFile = argv[++i];     // write how often each pair-pool algorithm was used
     else if (a[0] == '-') { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -1417,28 +1429,31 @@ int main(int argc, char **argv) {
   const bool keep = o.writeMoves || o.verify;
   const int baseRestarts = gMergeRestarts;
   Result best;
+  // frame-free wings do not depend on the width: solve them once for every run
+  std::unique_ptr<EdgesOut> edges0;
+  auto sharedEdges = [&]() -> const EdgesOut * {
+    if (!o.freeWings) return nullptr;
+    if (!edges0) {
+      edges0.reset(new EdgesOut(runEdges(*R, o, initial, 0, nullptr, keep, o.seed * 0x9E3779B97F4A7C15ULL | 1)));
+      if (!edges0->ok) return nullptr;
+    }
+    return edges0.get();
+  };
   if (!o.doubling && timeMode) {
-    // Time budget: solve at widths 1, 2, 4, ... while these probes use about
-    // 10% of the solve budget, then one final run at the widest width the
-    // calibrated time curve (scaled by the last probe) predicts to fit 85% of
-    // what is left.  The best solve wins.
-    const double target = o.timeBudget > 0 ? o.timeBudget : 10.0 + 50.0 * N / 1024.0;
-    const double solveBudget = std::max(0.0, target - (now() - tProgram));
-    printf("# time budget %.1fs from start (load %.1fs): probes up to %.1fs, then one final run\n", target, tLoad,
-           0.1 * solveBudget);
     auto runSeed = [&](long k) { uint64_t x = (o.seed + k * 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL; return (x ^ (x >> 31)) | 1; };
     const int maxW = 1 << 16;
-    std::vector<std::pair<int, double>> probes;
-    const double tProbe0 = now();
     long runNo = 0;
     std::signal(SIGINT, onSigint);  // Ctrl-C: stop and report the best solve so far
+    std::vector<std::pair<int, double>> probes;
     auto runAt = [&](int w, const char *what) {
       if (gStop) return false;
       uint64_t sd = runSeed(runNo++);
       R->setSeed(sd);
       const std::atomic<bool> *stop = best.ok ? &gStop : nullptr;  // the first run always completes
       R->setStop(stop);
-      Result r = solveOnce(*R, o, initial, w, stop, keep, sd);
+      const EdgesOut *E0 = sharedEdges();
+      if (o.freeWings && !E0) return false;
+      Result r = solveOnce(*R, o, initial, w, stop, keep, sd, E0);
       if (r.aborted || !r.ok) return false;
       const bool better = !best.ok || r.total() < best.total();
       printf("  %s width %5d: total %8ld  %.2fs%s\n", what, w, r.total(), r.tTotal, better ? "  best" : "");
@@ -1447,32 +1462,71 @@ int main(int argc, char **argv) {
       if (better) best = std::move(r);
       return true;
     };
-    // the calibrated curve, scaled to this machine by the last (largest) probe
-    auto predict = [&](int w) {
-      const auto [w1, t1] = probes.back();
-      return calTime(N, w) * (t1 / calTime(N, w1));
-    };
-    int w = 1;
-    if (!runAt(w, "probe")) return 1;
-    while (!gStop && w < maxW && (now() - tProbe0) + predict(2 * w) <= 0.1 * solveBudget) {
-      w *= 2;
-      if (!runAt(w, "probe") && !gStop) return 1;
-    }
-    // final run: the widest width predicted to fit 85% of what is left
-    const double left = target - (now() - tProgram);
-    int lo = w, hi = maxW;
-    while (lo < hi) {
-      int mid = lo + (hi - lo + 1) / 2;
-      if (predict(mid) <= 0.85 * left) lo = mid;
-      else hi = mid - 1;
-    }
-    if (lo > w && !gStop) {
-      printf("  final width %d (predicted %.1fs of %.1fs left)\n", lo, predict(lo), left);
-      if (!runAt(lo, "final") && !gStop) return 1;
+    const double target = o.timeBudget > 0 ? o.timeBudget : 10.0 + 50.0 * N / 1024.0;
+    if (o.timeBudget > 0) {
+      // --time: a wall-clock budget.  Solve at widths 1, 2, 4, ... while these
+      // probes use about 10% of the solve budget, then one final run at the
+      // widest width the calibrated time curve (scaled by the last probe)
+      // predicts to fit 85% of what is left.  The best solve wins.  Depends on
+      // the machine and its load: not reproducible.
+      const double solveBudget = std::max(0.0, target - (now() - tProgram));
+      printf("# time budget %.1fs from start (load %.1fs): probes up to %.1fs, then one final run\n", target, tLoad,
+             0.1 * solveBudget);
+      // the calibrated curve, scaled to this machine by the last (largest) probe
+      auto predict = [&](int w) {
+        const auto [w1, t1] = probes.back();
+        return calTime(N, w) * (t1 / calTime(N, w1));
+      };
+      const double tProbe0 = now();
+      int w = 1;
+      if (!runAt(w, "probe")) return 1;
+      while (!gStop && w < maxW && (now() - tProbe0) + predict(2 * w) <= 0.1 * solveBudget) {
+        w *= 2;
+        if (!runAt(w, "probe") && !gStop) return 1;
+      }
+      // final run: the widest width predicted to fit 85% of what is left
+      const double left = target - (now() - tProgram);
+      int lo = w, hi = maxW;
+      while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (predict(mid) <= 0.85 * left) lo = mid;
+        else hi = mid - 1;
+      }
+      if (lo > w && !gStop) {
+        printf("  final width %d (predicted %.1fs of %.1fs left)\n", lo, predict(lo), left);
+        if (!runAt(lo, "final") && !gStop) return 1;
+      }
+    } else {
+      // default: the same schedule, planned in advance from the calibrated
+      // curve alone (reference seconds on the calibration machine), so the
+      // widths, the runs and the solution depend only on N and the seed
+      const double solveBudget = std::max(1.0, target - 3.0);  // ~3 s of loading in the target
+      std::vector<int> widths = {1};
+      double used = calTime(N, 1);
+      while (widths.back() < maxW && used + calTime(N, 2 * widths.back()) <= 0.1 * solveBudget) {
+        widths.push_back(2 * widths.back());
+        used += calTime(N, widths.back());
+      }
+      const double left = solveBudget - used;
+      int lo = widths.back(), hi = maxW;
+      while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if (calTime(N, mid) <= 0.85 * left) lo = mid;
+        else hi = mid - 1;
+      }
+      const int finalW = lo > widths.back() ? lo : 0;
+      printf("# effort: %.1f reference seconds (10 + 50 N/1024): widths", target);
+      for (int x : widths) printf(" %d", x);
+      if (finalW) printf(", final width %d", finalW);
+      printf(" (work-based and reproducible; --time s for a wall-clock budget)\n");
+      for (int x : widths)
+        if (!runAt(x, "probe") && !gStop) return 1;
+      if (finalW && !gStop && !runAt(finalW, "final") && !gStop) return 1;
+      if (!best.ok) return 1;
     }
     if (gStop) printf("  (interrupted: the best solve so far)\n");
     printDetail(o, best);
-    printf("  TOTAL          %6ld moves   (load %.1fs, corners %.2fs, wall %.3fs; time-budget run %.1fs of %.1fs)\n",
+    printf("  TOTAL          %6ld moves   (load %.1fs, corners %.2fs, wall %.3fs; run %.1fs, budget %.1fs)\n",
            best.total(), tLoad, best.tCorners, best.tTotal, now() - tProgram, target);
   } else if (!o.doubling) {
     R->setSeed(o.seed);
@@ -1502,7 +1556,9 @@ int main(int argc, char **argv) {
           uint64_t sd = runSeed(runNo++);
           R->setSeed(sd);
           gMergeRestarts = std::max(baseRestarts, 4 * w);  // -2: wider steps, bigger budgets, more restarts
-          Result r = solveOnce(*R, o, initial, w, stop, keep, sd);
+          const EdgesOut *E0 = sharedEdges();
+          if (o.freeWings && !E0) { gStop = true; break; }
+          Result r = solveOnce(*R, o, initial, w, stop, keep, sd, E0);
           if (r.aborted || !r.ok) { gStop = true; break; }
           bool better = !best.ok || r.total() < best.total();
           printf("  width %5d: total %8ld  (edges %ld, corners+middle edges %ld, centres %ld)  %.2fs, %.1fs since start%s\n", w,

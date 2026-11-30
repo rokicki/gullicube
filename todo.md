@@ -1,7 +1,6 @@
 # TODO
 
-- Remove everything time-based so results are reproducible: replace time budgets
-  (`--time`, the merge time budget `--mergeshare`, Ctrl-C/time-mode width growth,
-  anything else that reads the clock to decide how much to search) with
-  work-based limits (node / expansion counts), so the same seed and options always
-  give the same solution.
+- Reproducibility is done for the default mode (work-based effort schedule,
+  merge work budgets, thread-count-independent beams).  Left: `--time` and
+  Ctrl-C are wall-clock by design.  A regression test that solves one seed at
+  several -t values and compares the move lists would keep it that way.

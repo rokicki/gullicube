@@ -32,13 +32,20 @@ lookup).
 - **Moves:** one per layer turn (a half turn counts 1). Notation: `3R2` turns
   the third layer from R by a half turn, `U'` is the U face
   counter-clockwise.
-- **Seed:** without `--seed` a random state is chosen from system entropy,
-  and the seed is printed as `# seed S` so the run can be repeated.
+- **Seed and reproducibility:** without `--seed` a random state is chosen
+  from system entropy, and the seed is printed as `# seed S` so the run can be
+  repeated.  Every limit is work-based, so the same N, scramble, options and
+  seed give the same solution on any machine and any thread count (`-t`).
+  The exceptions are `--time` (a wall-clock budget) and stopping with Ctrl-C.
 - **Checking:** `--verify` replays scramble + solution on an independent
   sticker simulator. It needs a move scramble (`-r`, `-R` or `-i`).
-- **Effort:** the `-b` beam width is the main knob. Wings use 4× that width
-  (`--wingfactor`), and the merge gets a time budget of half the pair search
-  time (`--mergeshare`).
+- **Effort:** by default, an effort of 10 + 50 N/1024 reference seconds:
+  solves at widths 1, 2, 4, ... and one final wide run, planned in advance
+  from a calibrated cost model (announced as `# effort: ...`); the best solve
+  wins.  `-b` gives one solve at that beam width; `--time s` instead fits the
+  schedule to a wall-clock budget on this machine.  Frame-kept wings use 4×
+  the width (`--wingfactor`), and the merge gets a work budget of half the
+  pair beam's work (`--mergeshare`).
 - **Memory:** about 3 GB (0.6 GB with `--fast`).
 
 ## How it solves
@@ -67,7 +74,7 @@ lookup).
    move only that orbit.
 5. **One merge** of all centre algorithms, reordered within their dependency
    lattice to cancel moves at the seams: a merge beam for small cubes, a
-   budgeted greedy merge for large ones.
+   work-budgeted greedy merge for large ones.
 
 Every phase has a guaranteed fallback (3-cycle tables), so a solve always
 completes.

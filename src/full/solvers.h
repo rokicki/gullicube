@@ -736,6 +736,7 @@ struct TableBeam {
   // with timing, per node by its number of correct positions: nodes, algorithms
   // surviving the keep-solved filter (each fully scored), and admitted (score >= weakest)
   mutable std::atomic<long> histNodes[49] = {}, histSurv[49] = {}, histAdmit[49] = {};
+  mutable std::atomic<long> workNodes{0};  // nodes expanded (all solves): the work the merge budget is measured against
   // with timing, per level (depth): nodes, scored, correct positions summed, and wall time
   mutable std::atomic<long> lvNodes[60] = {}, lvSurv[60] = {}, lvCorrect[60] = {}, lvNs[60] = {};
   static long nsNow() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -987,6 +988,7 @@ struct TableBeam {
       const long tLevel = timing ? nsNow() : 0;
       if (stop && stop->load(std::memory_order_relaxed)) return {};
       nLevels++;
+      workNodes.fetch_add(level.size(), std::memory_order_relaxed);
       rejArena.swap(rejPrev);
       rejCorr.swap(rejCorrPrev);
       survDat.swap(survDatPrev); survBeg.swap(survBegPrev); survEnd.swap(survEndPrev); rejOk.swap(rejOkPrev);

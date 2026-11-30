@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <vector>
 #include <atomic>
-#include <chrono>
+#include <climits>
 #include <unordered_map>
 #include <queue>
 #include <tuple>
@@ -58,10 +58,15 @@ class Merger {
   }
 
   // Greedy merge.  Returns the merged moves; rawMoves / mergedMoves are filled.
-  // Time budget for the greedy merge (seconds, 0 = none): the number of
-  // candidates evaluated per step adapts (halving when the projected time
-  // exceeds the budget, doubling when well under, within [4, 256]).
-  double budget = 0;
+  // Work budget (0 = none), in ops: one op is a candidate evaluated (greedy),
+  // a seam scored or an order edge scanned (pairwise), or an improvement
+  // candidate considered, about 22 ns each.  Counted, never timed, so a merge
+  // does not depend on the machine's speed or load.  The greedy merge's
+  // candidates per step adapt (halving when the projected work exceeds the
+  // budget, doubling when well under, within [4, 256]).
+  long opBudget = 0;
+  mutable long opGreedyStep = 0, opGreedyEval = 0, opPairStep = 0, opPairScored = 0, opPairEdge = 0, opImpRun = 0, opImpCand = 0;
+  long ops() const { return opGreedyEval + opPairScored + opPairEdge + opImpCand; }
   std::vector<mv> merge(long &rawMoves, long &mergedMoves, std::vector<int> *order = nullptr) {
     if (order) order->clear();
     size_t n = insts.size();
@@ -92,7 +97,7 @@ class Merger {
     rawMoves = 0;
     for (auto &in : insts) rawMoves += in.moves.size();
     int mergeLim = getenv("MERGELIM") ? atoi(getenv("MERGELIM")) : 256;  // candidates evaluated per step (16: 1.5% worse at 256^3)
-    const auto tStart = std::chrono::steady_clock::now();
+    const long op0 = ops();
     auto bkey = [](int axis, int pos, int amt) { return ((uint64_t)axis << 32) | ((uint64_t)pos << 2) | (uint64_t)amt; };
     std::unordered_map<uint64_t, std::vector<int>> bucket;
     std::vector<char> placed(n, 0);
@@ -112,14 +117,14 @@ class Merger {
     while (nPlaced < n) {
       if ((++steps & 1023) == 0) {
         if (stop && stop->load(std::memory_order_relaxed)) break;
-        if (budget > 0) {  // pace: projected total time against the budget
-          double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-          double proj = el * n / std::max<size_t>(1, nPlaced);
-          if (proj > budget && mergeLim > 4) mergeLim /= 2;
-          else if (proj < 0.5 * budget && mergeLim < 256) mergeLim *= 2;
+        if (opBudget > 0) {  // pace: projected total work against the budget
+          double proj = (double)(ops() - op0) * n / std::max<size_t>(1, nPlaced);
+          if (proj > opBudget && mergeLim > 4) mergeLim /= 2;
+          else if (proj < 0.5 * opBudget && mergeLim < 256) mergeLim *= 2;
         }
       }
       int best = -1, bestSave = 0, evaluated = 0;
+      opGreedyStep++;
       if (!tail.empty()) {
         const Group &g = tail.back();
         for (int pass = 0; pass < 2 && evaluated < mergeLim; pass++)  // pass 0: cancelling twists, 1: merging
@@ -134,6 +139,7 @@ class Merger {
                 int i = v[k];
                 if (placed[i]) { v[k] = v.back(); v.pop_back(); continue; }  // lazy removal
                 evaluated++;
+                opGreedyEval++;
                 int save = (int)insts[i].moves.size() - delta(insts[i].moves);
                 if (save > bestSave) { bestSave = save; best = i; }
               }
@@ -289,8 +295,8 @@ class Merger {
   // seam's priority; the joins themselves stay exact
   uint64_t pairSeed = 0;
   int pairNoise = 0;     // experiment: refuse seams between pieces further apart in the order (0: off)  // measured at 128^3: 64 costs 0.6% against 4096, at half the time
-  // with `budget` (seconds, shared with merge()): every 1024 heap steps the
-  // finish time is projected from the joins so far; over budget, the scan
+  // with `opBudget` (ops, shared with merge()): every 1024 heap steps the
+  // total work is projected from the joins so far; over budget, the scan
   // limit and search cap halve (down to 8); over twice the budget once at
   // the minimum, joining stops and the pieces so far are laid out.
   long pairStatJoins = 0, pairStatRejected = 0, pairStatCapped = 0, pairStatVisits = 0, pairStatEdges = 0, pairStatScored = 0, pairStatEdgesOk = 0, pairStatRefDirect = 0, pairStatRefLong = 0, pairStatRefBetween = 0;
@@ -386,6 +392,7 @@ class Merger {
               if (std::find(rejected[i].begin(), rejected[i].end(), j) != rejected[i].end()) continue;
               evaluated++;
               pairStatScored++;
+              opPairScored++;
               const int s = seamSave(i, j);
               if (s > best || (s == best && s > 0 && tieJ(j) < tieJ(bj))) { best = s; bj = j; }
             }
@@ -427,6 +434,7 @@ class Merger {
         stack.pop_back();
         if (++visits > pairVisitCap) return -1;
         pairStatEdges += outs[r].size();
+        opPairEdge += outs[r].size() + 1;
         edgesHere += outs[r].size();
         for (int x : outs[r]) {
           int q = find(x);
@@ -453,6 +461,7 @@ class Merger {
         stack.pop_back();
         if (++visits > pairVisitCap) return -1;
         pairStatEdges += ins[r].size();
+        opPairEdge += ins[r].size() + 1;
         edgesHere += ins[r].size();
         for (int x : ins[r]) {
           int q = find(x);
@@ -501,21 +510,22 @@ class Merger {
       auto [s, j] = bestFrom(i);
       if (j >= 0) heap.push({prio(s, i, j), tieI(i), i, j});
     }
-    long steps = 0;
-    const auto tStart = std::chrono::steady_clock::now();
+    long steps = 0, joins = 0;
+    const long op0 = ops();
     const long joinsMax = n;  // at most n - 1 joins; projection by joins done
     while (!heap.empty()) {
       if ((++steps & 1023) == 0) {
         if (stop && stop->load(std::memory_order_relaxed)) break;
-        if (budget > 0 && pairStatJoins > 0) {
-          double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-          double proj = el * joinsMax / pairStatJoins;
-          if (proj > budget && (pairLim > 8 || pairVisitCap > 8)) { pairLim = std::max(8, pairLim / 2); pairVisitCap = std::max(8, pairVisitCap / 2); }
-          else if (pairLim <= 8 && pairVisitCap <= 8 && el > 2 * budget) break;
+        if (opBudget > 0 && joins > 0) {
+          const long used = ops() - op0;
+          double proj = (double)used * joinsMax / joins;
+          if (proj > opBudget && (pairLim > 8 || pairVisitCap > 8)) { pairLim = std::max(8, pairLim / 2); pairVisitCap = std::max(8, pairVisitCap / 2); }
+          else if (pairLim <= 8 && pairVisitCap <= 8 && used > 2 * opBudget) break;
         }
       }
       auto [pr, tie, i, j] = heap.top();
       heap.pop();
+      opPairStep++;
       if (succ[i] >= 0) continue;  // no longer a piece end
       const int P = find(i), Q = find(j);
       if (pred[j] >= 0 || P == Q) {  // stale target: look again
@@ -533,6 +543,7 @@ class Merger {
         continue;
       }
       pairStatJoins++;
+      joins++;
       succ[i] = j;
       pred[j] = i;
       const int ti = ptail[find(i)];  // the new piece end looks for its best seam
@@ -614,8 +625,8 @@ class Merger {
   // before the run and every successor after it (order labels) and the
   // pairwise seam savings rise.  Passes until nothing gains (at most maxPass).
   int impRun = 3, impPass = 20, impCand = 64;
-  // improvement stops at this time (mergeBest sets it from `budget`)
-  std::chrono::steady_clock::time_point impDeadline = std::chrono::steady_clock::time_point::max();
+  // improvement stops once ops() passes this (mergeBest sets it from `opBudget`)
+  long impOpLimit = LONG_MAX;
   std::vector<int> improveOrder(const std::vector<int> &start) const {
     const int n = insts.size();
     if (n < 2) return start;
@@ -669,7 +680,7 @@ class Merger {
       long accepted = 0;
       bool late = false;
       for (int x0 = 0; x0 < n && !late; x0++) {
-        if ((x0 & 255) == 0 && std::chrono::steady_clock::now() > impDeadline) late = true;
+        if ((x0 & 255) == 0 && ops() > impOpLimit) late = true;
         int xe = x0;
         for (int len = 1; len <= impRun; len++) {
           if (len > 1) { xe = nx[xe]; if (xe < 0) break; }
@@ -683,9 +694,11 @@ class Merger {
             for (int t : su[y]) if (!inRun(t)) { hi = std::min(hi, lab[t]); hasSucc = true; }
             if (y == xe) break;
           }
+          opImpRun++;
           const int removeGain = save(P, Nn) - save(P, x0) - save(xe, Nn);
           int bestGain = 0, bu = -2, bv = -2, evaluated = 0;
           auto consider = [&](int u, int v) {
+            opImpCand++;
             if (inRun(u) || inRun(v) || (u == P && v == Nn)) return;
             if (u >= 0 ? lab[u] < lo : hasPred) return;
             if (v >= 0 ? lab[v] > hi : hasSucc) return;
@@ -737,21 +750,24 @@ class Merger {
     return out;
   }
   // The merge: pairwise (levels above pairMaxInst instances), improved; then
-  // seeded pairwise restarts, each improved, while the time `budget` allows
-  // and at most `restarts` of them; the cheapest order wins.
+  // seeded pairwise restarts, each improved, as many as the work budget
+  // `opBudget` allows (at most `restarts`); the cheapest order wins.  The
+  // count is fixed before the restarts start (from the first run's work), so
+  // the result depends neither on timing nor on the thread count.
   int restarts = 256;
   int threads = 1;  // restarts run on this many threads (the result does not depend on it)
+  static constexpr int kRestartParallel = 8;  // the budget counts restarts as running 8 at a time
   int pairMaxInst = 20000;
   long statRestarts = 0;
   std::vector<mv> mergeBest(long &rawMoves, long &mergedMoves, std::vector<int> *order = nullptr) {
-    const auto t0 = std::chrono::steady_clock::now();
-    auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     rawMoves = 0;
     for (auto &in : insts) rawMoves += in.moves.size();
     const int n = insts.size();
-    impDeadline = budget > 0 ? t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(budget))
-                             : std::chrono::steady_clock::time_point::max();
+    const long op0 = ops();
+    impOpLimit = opBudget > 0 ? op0 + opBudget : LONG_MAX;
     std::vector<int> best;
+    const bool cal = getenv("MERGECAL");
+    long c0[7] = {opGreedyStep, opGreedyEval, opPairStep, opPairScored, opPairEdge, opImpRun, opImpCand};
     if (n <= pairMaxInst) {
       long r, m;
       pairSeed = 0;
@@ -759,42 +775,44 @@ class Merger {
     } else
       best = levelsOrder();
     best = improveOrder(best);
+    if (cal)
+      fprintf(stderr, "MERGECAL n %d greedy %ld %ld pair %ld %ld %ld improve %ld %ld\n", n,
+              opGreedyStep - c0[0], opGreedyEval - c0[1], opPairStep - c0[2], opPairScored - c0[3], opPairEdge - c0[4],
+              opImpRun - c0[5], opImpCand - c0[6]);
     long bestCost = orderCost(best);
     statRestarts = 0;
     if (n <= pairMaxInst && restarts > 0) {
-      // seeded restarts on `threads` threads; each improved; the cheapest order
-      // wins, ties to the lower seed (so the result does not depend on timing)
-      const double one = elapsed();  // a restart costs about as much as the first run
-      std::atomic<int> nextSeed{1};
-      std::atomic<long> done{0};
+      const long one = std::max(1L, ops() - op0);  // a restart costs about as much as the first run
+      long R = restarts;
+      if (opBudget > 0) R = std::min<long>(R, std::max(0L, kRestartParallel * (opBudget - one) / one));
+      std::atomic<long> nextSeed{1};
       std::mutex mu;
       int bestSeed = 0;
       auto worker = [&]() {
         Merger m = *this;
-        m.budget = 0;
+        m.opBudget = 0;
+        m.impOpLimit = LONG_MAX;
         m.stop = stop;
         for (;;) {
           if (stop && stop->load(std::memory_order_relaxed)) break;
-          if (budget > 0 && elapsed() + one > budget) break;
-          const int k = nextSeed++;
-          if (k > restarts) break;
+          const long k = nextSeed++;
+          if (k > R) break;
           m.pairSeed = k;
           long r, x;
           std::vector<int> o;
           m.mergePairwise(r, x, &o);
           o = m.improveOrder(o);
           const long c = m.orderCost(o);
-          done++;
           std::lock_guard<std::mutex> g(mu);
           if (c < bestCost || (c == bestCost && k < bestSeed)) { bestCost = c; bestSeed = k; best = std::move(o); }
         }
       };
-      const int T = std::max(1, std::min(threads, restarts));
+      const int T = std::max(1L, std::min<long>(threads, R));
       std::vector<std::thread> th;
       for (int t = 1; t < T; t++) th.emplace_back(worker);
       worker();
       for (auto &t : th) t.join();
-      statRestarts = done;
+      statRestarts = R;
     }
     pairSeed = 0;
     tail.clear();
